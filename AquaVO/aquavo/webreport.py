@@ -18,20 +18,41 @@ MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 esc = html.escape
 
 
+def _ink(hex_color):
+    """Readable text colour on top of a filled shape."""
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    return "#0F172A" if (0.299 * r + 0.587 * g + 0.114 * b) / 255 > 0.6 else "#fff"
+
+
+def _tw(s, px=9.5):
+    """Approximate text width in the SVG (Segoe UI)."""
+    return len(str(s)) * px * 0.58
+
+
+def _num(v):
+    return f"{v:,.0f}" if abs(v - round(v)) < 1e-9 else f"{v:,.1f}"
+
+
 def svg_donut(data: dict, colors: dict | None = None, size=220):
     data = {k: v for k, v in data.items() if v > 0}
     total = sum(data.values()) or 1
     r, cx, cy, sw = size * 0.36, size / 2, size / 2, size * 0.16
     circ = 2 * math.pi * r
     off = 0.0
-    arcs = []
+    arcs, vals = [], []
     for i, (label, v) in enumerate(data.items()):
         col = (colors or {}).get(label, theme.CHART_SERIES[i % len(theme.CHART_SERIES)])
         frac = v / total
         arcs.append(f"<circle r='{r:.1f}' cx='{cx}' cy='{cy}' fill='none' stroke='{col}' stroke-width='{sw:.1f}' "
                     f"stroke-dasharray='{frac * circ:.2f} {circ:.2f}' stroke-dashoffset='{-off * circ:.2f}' "
                     f"transform='rotate(-90 {cx} {cy})'><title>{esc(label)}: {v} ({frac * 100:.0f}%)</title></circle>")
+        if frac * circ >= _tw(v, 11) + 8:          # value inside the slice when it fits
+            a = (off + frac / 2) * 2 * math.pi
+            vals.append(f"<text x='{cx + r * math.sin(a):.1f}' y='{cy - r * math.cos(a) + 4:.1f}' text-anchor='middle' "
+                        f"class='sv' fill='{_ink(col)}'>{v}</text>")
         off += frac
+    arcs += vals
     legend = "".join(
         f"<div class='lg'><span style='background:{(colors or {}).get(l, theme.CHART_SERIES[i % len(theme.CHART_SERIES)])}'></span>"
         f"{esc(l)} <b>{v}</b> <i>{v / total * 100:.0f}%</i></div>" for i, (l, v) in enumerate(data.items()))
@@ -40,8 +61,11 @@ def svg_donut(data: dict, colors: dict | None = None, size=220):
             f"<text x='{cx}' y='{cy + 18}' text-anchor='middle' class='small'>VOs</text></svg><div>{legend}</div></div>")
 
 
-def svg_bars(categories, sets, stacked=False, height=260, horizontal=False):
-    """sets: [(name, values, colour)]"""
+def svg_bars(categories, sets, stacked=False, height=260, horizontal=False, fmt=None, end_labels=None,
+             bar_colors=None, label_w=150, totals=False):
+    """sets: [(name, values, colour)]. Values are written on the bars when they fit; stacked bars get
+    their total at the end. end_labels overrides that end text; bar_colors colours each bar (one series)."""
+    fmt = fmt or _num
     n = len(categories)
     if n == 0:
         return "<div class='muted'>No data</div>"
@@ -52,31 +76,35 @@ def svg_bars(categories, sets, stacked=False, height=260, horizontal=False):
     out = []
     if horizontal:
         row = 26
-        W, L = 760, 150
+        W, L = 760, label_w
+        ends = end_labels if end_labels is not None else (
+            [fmt(sum(s[1][i] for s in sets)) for i in range(n)] if stacked else [fmt(v) for v in sets[0][1]])
+        R = max(40, max((_tw(e) for e in ends), default=0) + 14)
         H = row * n + 30
         for i, cat in enumerate(categories):
             y = 8 + i * row
-            out.append(f"<text x='{L - 8}' y='{y + 15}' text-anchor='end' class='ax'>{esc(str(cat))[:22]}</text>")
+            out.append(f"<text x='{L - 8}' y='{y + 15}' text-anchor='end' class='ax'>{esc(str(cat)[:int(L / 6.2)])}</text>")
             x = L
-            for name, vals, col in sets:
+            nz = sum(1 for s in sets if s[1][i] > 0)
+            for j, (name, vals, col) in enumerate(sets):
+                if not stacked and j:
+                    break
+                col = bar_colors[i] if bar_colors else col
                 v = max(vals[i], 0)
-                w = (W - L - 40) * v / mx
-                if stacked:
-                    out.append(f"<rect x='{x:.1f}' y='{y}' width='{w:.1f}' height='{row - 8}' rx='3' fill='{col}'>"
-                               f"<title>{esc(str(cat))} · {esc(name)}: {vals[i]:,.0f}</title></rect>")
-                    if w > 22:
-                        out.append(f"<text x='{x + w / 2:.1f}' y='{y + 13}' text-anchor='middle' class='in'>{vals[i]:,.0f}</text>")
-                    x += w
-            if not stacked:
-                v = sets[0][1][i]
-                w = (W - L - 60) * max(v, 0) / mx
-                out.append(f"<rect x='{L}' y='{y}' width='{w:.1f}' height='{row - 8}' rx='3' fill='{sets[0][2]}'>"
-                           f"<title>{esc(str(cat))}: {v:,.1f}</title></rect>"
-                           f"<text x='{L + w + 6:.1f}' y='{y + 13}' class='ax'>{v:,.1f}</text>")
-        return f"<svg viewBox='0 0 {W} {H}' class='chart'>{''.join(out)}</svg>" + _legend(sets)
+                w = (W - L - R) * v / mx
+                out.append(f"<rect x='{x:.1f}' y='{y}' width='{w:.1f}' height='{row - 8}' rx='3' fill='{col}'>"
+                           f"<title>{esc(str(cat))} · {esc(name)}: {fmt(vals[i])}</title></rect>")
+                if stacked and nz > 1 and v and w > _tw(fmt(v)) + 8:
+                    out.append(f"<text x='{x + w / 2:.1f}' y='{y + 13}' text-anchor='middle' class='in' "
+                               f"fill='{_ink(col)}'>{fmt(v)}</text>")
+                x += w
+            if ends[i] and (x > L or end_labels is not None):
+                out.append(f"<text x='{x + 6:.1f}' y='{y + 13}' class='vl'>{esc(ends[i])}</text>")
+        return f"<svg viewBox='0 0 {W} {H}' class='chart'>{''.join(out)}</svg>" + _legend(sets, totals, fmt)
     W, B, L = 760, 30, 34
     H = height
     ph = H - B - 10
+    mx *= 1.12                                   # head-room for the value labels
     gw = (W - L - 10) / n
     for t in range(5):
         y = 10 + ph * t / 4
@@ -92,16 +120,23 @@ def svg_bars(categories, sets, stacked=False, height=260, horizontal=False):
                 h = ph * max(vals[i], 0) / mx
                 y -= h
                 out.append(f"<rect x='{x0 + gw * 0.18:.1f}' y='{y:.1f}' width='{gw * 0.64:.1f}' height='{h:.1f}' fill='{col}'>"
-                           f"<title>{esc(str(cat))} · {esc(name)}: {vals[i]:,.0f}</title></rect>")
+                           f"<title>{esc(str(cat))} · {esc(name)}: {fmt(vals[i])}</title></rect>")
+            tot = sum(max(s[1][i], 0) for s in sets)
+            if tot and _tw(fmt(tot)) <= gw * 0.9:
+                out.append(f"<text x='{x0 + gw / 2:.1f}' y='{y - 4:.1f}' text-anchor='middle' class='vl'>{fmt(tot)}</text>")
         else:
             bw = gw * 0.8 / k
             for j, (name, vals, col) in enumerate(sets):
                 h = ph * max(vals[i], 0) / mx
-                out.append(f"<rect x='{x0 + gw * 0.1 + j * bw:.1f}' y='{base - h:.1f}' width='{bw * 0.92:.1f}' height='{h:.1f}' "
-                           f"rx='2' fill='{col}'><title>{esc(str(cat))} · {esc(name)}: {vals[i]:,.0f}</title></rect>")
+                bx = x0 + gw * 0.1 + j * bw
+                out.append(f"<rect x='{bx:.1f}' y='{base - h:.1f}' width='{bw * 0.92:.1f}' height='{h:.1f}' "
+                           f"rx='2' fill='{col}'><title>{esc(str(cat))} · {esc(name)}: {fmt(vals[i])}</title></rect>")
+                if vals[i] > 0 and _tw(fmt(vals[i])) <= (gw * 0.9 if k == 1 else bw + 2):
+                    out.append(f"<text x='{bx + bw * 0.46:.1f}' y='{base - h - 4:.1f}' text-anchor='middle' "
+                               f"class='vl'>{fmt(vals[i])}</text>")
         if n <= 26 or i % max(1, n // 26) == 0:
             out.append(f"<text x='{x0 + gw / 2:.1f}' y='{H - 12}' text-anchor='middle' class='ax'>{esc(str(cat))}</text>")
-    return f"<svg viewBox='0 0 {W} {H}' class='chart'>{''.join(out)}</svg>" + _legend(sets)
+    return f"<svg viewBox='0 0 {W} {H}' class='chart'>{''.join(out)}</svg>" + _legend(sets, totals, fmt)
 
 
 def svg_lines(categories, lines, height=240):
@@ -121,18 +156,26 @@ def svg_lines(categories, lines, height=240):
         pts = " ".join(f"{L + i * step:.1f},{10 + ph * (1 - v / mx):.1f}" for i, v in enumerate(vals))
         out.append(f"<polyline points='{pts}' fill='none' stroke='{col}' stroke-width='2.5' stroke-linejoin='round'/>")
         last = vals[-1]
-        out.append(f"<circle cx='{L + (n - 1) * step:.1f}' cy='{10 + ph * (1 - last / mx):.1f}' r='4' fill='{col}'>"
-                   f"<title>{esc(name)}: {last:,.1f}</title></circle>")
+        ex, ey = L + (n - 1) * step, 10 + ph * (1 - last / mx)
+        txt = f"{last:,.0f}"
+        pw = _tw(txt, 10.5) + 14
+        py = ey - 26 if ey - 26 >= 0 else ey + 8
+        out.append(f"<circle cx='{ex:.1f}' cy='{ey:.1f}' r='4' fill='{col}'><title>{esc(name)}: {last:,.1f}</title></circle>"
+                   f"<rect x='{ex - pw + 4:.1f}' y='{py:.1f}' width='{pw:.1f}' height='18' rx='9' fill='{col}'/>"
+                   f"<text x='{ex - pw / 2 + 4:.1f}' y='{py + 13:.1f}' text-anchor='middle' class='in' "
+                   f"fill='{_ink(col)}'>{txt}</text>")
     every = max(1, n // 12)
     for i in range(0, n, every):
         out.append(f"<text x='{L + i * step:.1f}' y='{height - 12}' text-anchor='middle' class='ax'>{esc(str(categories[i]))}</text>")
     return f"<svg viewBox='0 0 {W} {height}' class='chart'>{''.join(out)}</svg>" + _legend(lines)
 
 
-def _legend(sets):
+def _legend(sets, totals=False, fmt=_num):
     if len(sets) < 2:
         return ""
-    return "<div class='legend'>" + "".join(f"<span><i style='background:{c}'></i>{esc(n)}</span>" for n, _, c in sets) + "</div>"
+    return "<div class='legend'>" + "".join(
+        f"<span><i style='background:{c}'></i>{esc(n)}{f' <b>({fmt(sum(v))})</b>' if totals else ''}</span>"
+        for n, v, c in sets) + "</div>"
 
 
 CSS = """
@@ -149,7 +192,8 @@ main{padding:20px 28px;max-width:1500px;margin:auto}
 .kpi .v{font-size:26px;font-weight:700;color:var(--c)}.kpi .s{font-size:11px;color:var(--muted)}
 .card{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:14px 18px;margin-bottom:16px;overflow:hidden}
 .card h2{margin:0 0 2px;font-size:16px;color:var(--title)}.card .hint{color:var(--muted);font-size:12px;margin-bottom:8px}
-svg.chart{width:100%;height:auto}.ax{fill:var(--muted);font-size:10px}.grid{stroke:var(--grid)}.in{fill:#fff;font-size:10px;font-weight:600}
+svg.chart{width:100%;height:auto}.ax{fill:var(--muted);font-size:10px}.grid{stroke:var(--grid)}.in{font-size:10px;font-weight:600}
+.vl{fill:var(--title);font-size:9.5px;font-weight:600}.sv{font-size:11px;font-weight:700}.legend b{color:var(--title)}
 .big{fill:var(--title);font-size:30px;font-weight:700}.small{fill:var(--muted);font-size:11px}
 .donut{display:flex;align-items:center;gap:18px;flex-wrap:wrap}.lg{margin:4px 0;font-size:13px}.lg span{display:inline-block;width:11px;height:11px;border-radius:50%;margin-right:7px}
 .lg i{color:var(--muted);font-style:normal;margin-left:4px}
@@ -185,7 +229,8 @@ def build_html(vos, scope="All VOs"):
     hist = logic.age_histogram(vos)
     yr = max([v["_year"] for v in vos if v["_year"]] or [today.year])
     rec, voc, appr = logic.monthly_summary(vos, yr)
-    labels, open_n, appr_val = logic.backlog_trend(vos, yr)
+    labels, open_n, _ = logic.backlog_trend(vos, yr)
+    pv = [(s, a, n) for s, (a, n) in logic.pending_value_by_status(vos).items() if n]
     ps = sorted(logic.project_summary(vos), key=lambda r: -r["count"])
     sd = logic.stage_durations(vos)
     total = k["total"] or 1
@@ -214,7 +259,11 @@ def build_html(vos, scope="All VOs"):
     opts_st = "".join(f"<option>{esc(s)}</option>" for s, n in sc.items() if n)
     opts_pj = "".join(f"<option>{esc(p)}</option>" for p in sorted({v.get('project') for v in vos if v.get('project')}))
     backlog = svg_lines([f"{d:%d %b}" for d in labels], [("Open VOs", open_n, "#2563EB")]) if labels else ""
-    val = svg_lines([f"{d:%d %b}" for d in labels], [("Approved value (LKR Mn)", appr_val, "#16A34A")]) if labels else ""
+    val = svg_bars([s for s, _, _ in pv], [("LKR Mn", [a / 1e6 for _, a, _ in pv], "#7C3AED")], horizontal=True,
+                   end_labels=[f"{a / 1e6:,.1f} Mn · {n} VO{'s' if n != 1 else ''}" for _, a, n in pv],
+                   bar_colors=[logic.STATUS_COLORS.get(s, "#7C3AED") for s, _, _ in pv], label_w=190,
+                   fmt=lambda v: f"{v:,.1f}") if pv else "<div class='muted'>Nothing awaiting approval</div>"
+    pv_tot = f"LKR {sum(a for _, a, _ in pv) / 1e6:,.1f} Mn in {sum(n for _, _, n in pv)} VOs"
     body = f"""
 <header><svg width='46' height='46' viewBox='0 0 46 46'><rect width='46' height='46' rx='11' fill='#0E7490'/>
 <path d='M23 7 C26 13 33 20 33 27 A10 10 0 0 1 13 27 C13 20 20 13 23 7Z' fill='#67E8F9'/>
@@ -229,27 +278,30 @@ average approval cycle {k['avg_cycle']:.0f} days</div><div class='bar'><div styl
 <div class='card'><h2>VOs by file status</h2><div class='hint'>Where every VO currently sits.</div>{svg_donut(sc, logic.STATUS_COLORS)}</div>
 <div class='card'><h2>Pending approval duration</h2><div class='hint'>Days since receipt for VOs not yet approved by GM.</div>
 {svg_bars(list(hist.keys()), [("VOs", list(hist.values()), "#06B6D4")], height=240)}</div>
-<div class='card'><h2>Monthly activity {yr}</h2><div class='hint'>Received, taken to VOC, approved by GM.</div>
-{svg_bars(MONTHS, [("Received", rec, "#0E7490"), ("Taken to VOC", voc, "#F59E0B"), ("Approved", appr, "#16A34A")])}</div>
+<div class='card'><h2>Monthly activity {yr}</h2><div class='hint'>Received, taken to VOC, approved by GM (totals for the year in brackets).</div>
+{svg_bars(MONTHS, [("Received", rec, "#0E7490"), ("Taken to VOC", voc, "#F59E0B"), ("Approved", appr, "#16A34A")], totals=True)}</div>
 <div class='card'><h2>Backlog trend {yr}</h2><div class='hint'>Open VOs at the end of each week.</div>{backlog}</div>
-<div class='card'><h2>Cumulative approved value {yr}</h2><div class='hint'>LKR million, approved by GM.</div>{val}</div>
+<div class='card'><h2>Value awaiting approval by stage</h2><div class='hint'>Submitted value not yet approved by GM, by current file
+status – {pv_tot}.</div>{val}</div>
 <div class='card'><h2>Average days per stage</h2><div class='hint'>Where files wait the longest.</div>
-{svg_bars(list(sd.keys()), [("Avg days", [round(a, 1) for a, _ in sd.values()], "#7C3AED")], horizontal=True)}</div>
+{svg_bars(list(sd.keys()), [("Avg days", [round(a, 1) for a, _ in sd.values()], "#7C3AED")], horizontal=True, label_w=210,
+          fmt=lambda v: f"{v:,.1f} d")}</div>
 </div>
 <div class='card'><h2>Project progress</h2><div class='hint'>Approved vs in-progress VOs per project.</div>
-{svg_bars([r['project'] for r in ps], [("Approved", [r['approved_n'] for r in ps], "#16A34A"), ("In progress", [r['pending_n'] for r in ps], "#F59E0B")], stacked=True, horizontal=True)}</div>
+{svg_bars([r['project'] for r in ps], [("Approved", [r['approved_n'] for r in ps], "#16A34A"), ("In progress", [r['pending_n'] for r in ps], "#F59E0B")], stacked=True, horizontal=True, totals=True)}</div>
 <div class='card'><h2>All Variation Orders</h2>
 <div class='tools'><input id='q' placeholder='Search VO no., project, subject…' style='flex:1;min-width:220px'>
 <select id='st'><option value=''>All statuses</option>{opts_st}</select><select id='pj'><option value=''>All projects</option>{opts_pj}</select>
 <span id='cnt' class='muted' style='align-self:center'></span></div>
 <div class='scroll'><table id='vo'><thead><tr><th>Received</th><th>Project</th><th>VO</th><th>Subject</th><th>Amount (LKR)</th>
 <th>Status</th><th>Days</th></tr></thead><tbody>{''.join(rows)}</tbody></table></div></div>
-</main><footer>Read-only snapshot published by {theme.APP_NAME} v{theme.VERSION}. Open AquaVO to make changes.</footer>"""
+</main><footer>Read-only snapshot published by {theme.APP_NAME} v{theme.VERSION}. Open WSP VO Management System to make changes.</footer>"""
     return (f"<!doctype html><html lang='en'><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
             f"<title>{theme.APP_NAME} Dashboard</title><style>{CSS}</style></head><body>{body}<script>{JS}</script></body></html>")
 
 
-WEB_FILE = "AquaVO Dashboard.html"
+WEB_FILE = "WSP VO Dashboard.html"
+WEB_FILE_OLD = "AquaVO Dashboard.html"      # earlier name – turned into a link to the new page
 
 
 def publish(folder, vos, scope="All VOs") -> str:
@@ -259,4 +311,14 @@ def publish(folder, vos, scope="All VOs") -> str:
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(build_html(vos, scope))
     os.replace(tmp, path)
+    old = os.path.join(folder, WEB_FILE_OLD)
+    if os.path.exists(old):   # bookmarks to the old page keep working
+        try:
+            with open(old, "w", encoding="utf-8") as f:
+                f.write("<!doctype html><meta charset='utf-8'>"
+                        f"<meta http-equiv='refresh' content='0; url={WEB_FILE.replace(' ', '%20')}'>"
+                        f"<title>{theme.APP_NAME}</title><p>The dashboard has moved to "
+                        f"<a href='{WEB_FILE.replace(' ', '%20')}'>{WEB_FILE}</a>.</p>")
+        except OSError:
+            pass
     return path

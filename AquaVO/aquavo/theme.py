@@ -4,11 +4,14 @@ Semantic colour tokens (BG, CARD, TEXT, ...) are module globals that are rebound
 ``apply(mode)``. Code must always read them as ``theme.X`` at use-time.
 """
 
-APP_NAME = "AquaVO"
+APP_NAME = "WSP VO Management System"
+APP_SHORT = "WSP VO"                  # sidebar title (full name is too wide)
+APP_SHORT_SUB = "Management System"
+APP_ID = "NWSDB.AquaVO.1"             # Windows AppUserModelID – must match installer shortcuts
 APP_TAGLINE = "Variation Order Monitoring System"
 ORG_NAME = "National Water Supply & Drainage Board"
 ORG_SHORT = "NWSDB"
-VERSION = "1.1.0"
+VERSION = "1.3.0"
 
 # ---------------------------------------------------------------- fixed colours
 SIDEBAR = "#0B1F3A"
@@ -67,6 +70,7 @@ ICONS = {
     "contract": "", "meeting": "", "merge": "", "update": "",
     "pie": "", "download": "", "location": "", "newfolder": "",
 }
+ICONS["bell"] = ""      # Segoe 'Ringer' – notifications
 
 QSS = ""
 
@@ -115,6 +119,44 @@ def _make_check_image():
         CHECK_IMG = ""
 
 
+def arrow_image(direction: str, color: str) -> str:
+    """Chevron PNG (down/up) for drop-down and spin-box arrows; '' if it cannot be made."""
+    try:
+        import os
+        import tempfile
+        from PySide6.QtCore import QPointF, Qt
+        from PySide6.QtGui import QColor, QImage, QPainter, QPen
+        path = os.path.join(tempfile.gettempdir(),
+                            f"aquavo_arrow_{direction}_{color.strip('#')}.png").replace("\\", "/")
+        if not os.path.exists(path):
+            img = QImage(32, 32, QImage.Format_ARGB32)
+            img.fill(Qt.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(QColor(color), 3.6, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            pts = [QPointF(8, 12), QPointF(16, 20), QPointF(24, 12)]
+            if direction == "up":
+                pts = [QPointF(8, 20), QPointF(16, 12), QPointF(24, 20)]
+            p.drawPolyline(pts)
+            p.end()
+            img.save(path)
+        return path
+    except Exception:
+        return ""
+
+
+def _arrow_qss(g) -> str:
+    down, up = arrow_image("down", g["MUTED"]), arrow_image("up", g["MUTED"])
+    if not down:
+        return ""
+    return (f"QComboBox::down-arrow, QDateEdit::down-arrow {{ image: url({down}); width: 12px; height: 12px; }}\n"
+            f"QComboBox::down-arrow:disabled, QDateEdit::down-arrow:disabled {{ image: url({arrow_image('down', g['FAINT'])}); }}\n"
+            f"QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{ image: url({up}); width: 10px; height: 10px; }}\n"
+            f"QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{ image: url({down}); width: 10px; height: 10px; }}\n"
+            "QSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::up-button, QDoubleSpinBox::down-button "
+            "{ border: none; background: transparent; width: 18px; }\n")
+
+
 def apply(mode: str):
     """Switch the semantic palette and rebuild the style sheet."""
     global MODE, QSS
@@ -158,7 +200,7 @@ QToolTip {{ background: {SIDEBAR}; color: white; border: 1px solid {ACCENT}; pad
 /* ---------- sidebar ---------- */
 #Sidebar {{ background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 {SIDEBAR}, stop:1 {SIDEBAR_2}); border: none; }}
 #Sidebar QLabel {{ color: #CFE3F5; background: transparent; }}
-#BrandTitle {{ color: white; font-size: 17pt; font-weight: 700; }}
+#BrandTitle {{ color: white; font-size: 16pt; font-weight: 700; }}
 #BrandSub {{ color: #7DD3FC; font-size: 8.5pt; }}
 #NavButton {{ background: transparent; color: #B8CBE0; border: none; text-align: left;
     padding: 9px 12px; border-radius: 8px; font-size: 10.5pt; }}
@@ -235,7 +277,9 @@ QLineEdit:focus, QComboBox:focus, QDateEdit:focus, QSpinBox:focus, QDoubleSpinBo
 QPlainTextEdit:focus, QTextEdit:focus {{ border: 1.5px solid {ACCENT}; }}
 QLineEdit:disabled, QDateEdit:disabled, QComboBox:disabled, QPlainTextEdit:disabled {{ background: {g['INPUT_DIS']}; color: {g['FAINT']}; }}
 QLineEdit[readOnly="true"], QPlainTextEdit[readOnly="true"] {{ background: {g['INPUT_DIS']}; }}
-QComboBox::drop-down, QDateEdit::drop-down {{ border: none; width: 24px; }}
+QComboBox::drop-down, QDateEdit::drop-down {{ border: none; width: 24px; subcontrol-origin: padding; subcontrol-position: center right; }}
+QComboBox, QDateEdit {{ padding-right: 26px; }}
+{_arrow_qss(g)}
 QComboBox QAbstractItemView {{ background: {g['CARD']}; border: 1px solid {g['BORDER']};
     selection-background-color: {g['SEL']}; selection-color: {g['TEXT']}; outline: 0; padding: 4px; }}
 #SearchBox {{ padding-left: 10px; border-radius: 17px; min-height: 22px; }}

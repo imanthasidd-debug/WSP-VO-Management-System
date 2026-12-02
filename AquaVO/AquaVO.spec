@@ -1,4 +1,4 @@
-# PyInstaller spec - builds dist/AquaVO/AquaVO.exe (one-folder, windowed)
+# PyInstaller spec - builds "dist/WSP VO Management System/WSP VO Management System.exe" (one-folder, windowed)
 # -*- mode: python ; coding: utf-8 -*-
 
 EXCLUDES = [
@@ -22,7 +22,7 @@ a = Analysis(
     noarchive=False,
 )
 
-# Drop large Qt pieces AquaVO never uses (software OpenGL, QML/Quick, PDF, translations)
+# Drop large Qt pieces the program never uses (software OpenGL, QML/Quick, PDF, translations)
 DROP = ("opengl32sw.dll", "qt6pdf", "qpdf.dll", "qt6quick", "qt6qml", "qt6virtualkeyboard",
         "qtvirtualkeyboard", "qt6network")
 
@@ -42,11 +42,11 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="AquaVO",
+    name="WSP VO Management System",
     console=False,
     icon="assets/AquaVO.ico",
     version="version_info.txt",
     upx=False,
 )
-coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="AquaVO")
+coll = COLLECT(exe, a.binaries, a.datas, strip=False, upx=False, name="WSP VO Management System")
 

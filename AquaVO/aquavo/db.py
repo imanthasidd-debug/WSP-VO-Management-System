@@ -14,6 +14,21 @@ from datetime import date, datetime
 from . import logic
 
 VO_COLUMNS = logic.FIELD_KEYS + ["remarks", "planned_voc"]
+
+# Folder / file names kept next to the database. The old 'AquaVO …' names are still used where such a
+# folder already exists, so a shared database keeps working for PCs that run an older version.
+ATT_DIR, ATT_DIR_OLD = "WSP VO Attachments", "AquaVO Attachments"
+BAK_DIR, BAK_DIR_OLD = "WSP VO Backups", "AquaVO Backups"
+BAK_PREFIX, BAK_PREFIX_OLD = "WSP VO auto-backup ", "AquaVO-auto-"
+
+
+def pick_dir(folder: str, new: str, old: str) -> str:
+    n, o = os.path.join(folder, new), os.path.join(folder, old)
+    return o if (not os.path.isdir(n) and os.path.isdir(o)) else n
+
+
+def is_auto_backup(name: str) -> bool:
+    return name.endswith(".db") and name.startswith((BAK_PREFIX, BAK_PREFIX_OLD))
 CONTRACT_COLUMNS = ["contract_no", "project", "location", "contractor", "original_value", "currency",
                     "start_date", "completion_date", "notes"]
 ROLES = ["Admin", "Editor", "Viewer"]
@@ -91,6 +106,22 @@ class Database:
             self.conn.close()
         except Exception:
             pass
+
+    def reconnect(self) -> bool:
+        """Re-open the database file (after Windows sleep a network-share handle can go stale).
+        Keeps the old connection if the file cannot be reached yet."""
+        try:
+            new = sqlite3.connect(self.path, timeout=20)
+            new.row_factory = sqlite3.Row
+            new.execute("SELECT 1 FROM meta LIMIT 1").fetchall()
+        except Exception:
+            return False
+        old, self.conn = self.conn, new
+        try:
+            old.close()
+        except Exception:
+            pass
+        return True
 
     @property
     def folder(self):
@@ -342,7 +373,7 @@ class Database:
     # ---------------------------------------------------------- attachments
     @property
     def attachments_dir(self):
-        return os.path.join(self.folder, "AquaVO Attachments")
+        return pick_dir(self.folder, ATT_DIR, ATT_DIR_OLD)
 
     def list_attachments(self, vo_id) -> list[dict]:
         rows = [dict(r) for r in self.conn.execute("SELECT * FROM attachments WHERE vo_id=? ORDER BY id", (vo_id,))]
@@ -446,15 +477,33 @@ class Database:
 
     @property
     def backups_dir(self):
-        return os.path.join(self.folder, "AquaVO Backups")
+        return pick_dir(self.folder, BAK_DIR, BAK_DIR_OLD)
 
     def rolling_backup(self, keep=7) -> str | None:
         """One automatic backup per day, keeping the newest `keep` files."""
+        return Database.rolling_backup_of(self.path, keep)
+
+    @staticmethod
+    def rolling_backup_of(db_path: str, keep=7) -> str | None:
+        """Same as rolling_backup but with its own connection, so it can run on a worker thread
+        (used when closing, so an unreachable shared folder can never stop the program closing)."""
         try:
-            os.makedirs(self.backups_dir, exist_ok=True)
-            dest = os.path.join(self.backups_dir, f"AquaVO-auto-{date.today():%Y-%m-%d}.db")
-            self.backup_to(dest)
-            files = sorted(glob.glob(os.path.join(self.backups_dir, "AquaVO-auto-*.db")))
+            bdir = pick_dir(os.path.dirname(db_path), BAK_DIR, BAK_DIR_OLD)
+            os.makedirs(bdir, exist_ok=True)
+            prefix = BAK_PREFIX_OLD if os.path.basename(bdir) == BAK_DIR_OLD else BAK_PREFIX
+            dest = os.path.join(bdir, f"{prefix}{date.today():%Y-%m-%d}.db")
+            tmp = dest + ".part"            # written fully first, so a cut-off backup never replaces a good one
+            src = sqlite3.connect(db_path, timeout=5)
+            try:
+                bk = sqlite3.connect(tmp)
+                with bk:
+                    src.backup(bk)
+                bk.close()
+            finally:
+                src.close()
+            os.replace(tmp, dest)
+            files = sorted((f for f in glob.glob(os.path.join(bdir, "*.db")) if is_auto_backup(os.path.basename(f))),
+                           key=lambda f: os.path.basename(f)[-13:-3])     # by the YYYY-MM-DD in the name
             for f in files[:-keep]:
                 try:
                     os.remove(f)

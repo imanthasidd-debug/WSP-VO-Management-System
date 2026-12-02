@@ -2,7 +2,11 @@
 from __future__ import annotations
 
 import os
+import shutil
+import sqlite3
 import sys
+import threading
+import time
 from datetime import date
 
 from PySide6.QtCore import (QEasingCurve, QParallelAnimationGroup, QPropertyAnimation, QSettings, QTimer, Qt, QUrl)
@@ -12,9 +16,11 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QComboBox, QFrame, QH
                                QVBoxLayout, QWidget)
 
 from . import db as dbm
-from . import logic, theme, updater, webreport
+from . import logic, runtime, theme, updater, webreport
 from .db import Database
+from .runtime import LOG
 from .dialogs import ImportWizard, LoginDialog, ask, info
+from .notifications import BellButton, NotificationPanel, Notifier
 from .widgets import SETTINGS, Toast, app_logo_pixmap, glyph_icon, icon_button, splash_pixmap
 
 PAGES = [  # key, label, icon, subtitle, section
@@ -32,9 +38,64 @@ PAGES = [  # key, label, icon, subtitle, section
 SIDEBAR_W, SIDEBAR_MIN = 236, 70
 
 
+DB_FILE, DB_FILE_OLD = "WSP VO.db", "AquaVO.db"
+
+
+def old_default_db_path() -> str:
+    return os.path.join(runtime.appdata_base(), runtime.DATA_DIR_OLD, DB_FILE_OLD)
+
+
 def default_db_path() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "AquaVO", "AquaVO.db")
+    new = os.path.join(runtime.data_dir(), DB_FILE)
+    old = old_default_db_path()
+    return old if (not os.path.exists(new) and os.path.exists(old)) else new
+
+
+def migrate_local_data(settings: QSettings):
+    """The local data folder %LOCALAPPDATA%\\AquaVO became '%LOCALAPPDATA%\\WSP VO Management System'.
+    On first start the database, attachments and automatic backups are COPIED there (the old folder is
+    left untouched as a safety copy). A chosen / shared database is never moved."""
+    if os.environ.get("AQUAVO_DB"):
+        return
+    old = old_default_db_path()
+    new = os.path.join(runtime.data_dir(), DB_FILE)
+    configured = settings.value("db_path", "") or ""
+
+    def same(a, b):
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+    if (configured and not same(configured, old)) or not os.path.exists(old):
+        return
+    if not os.path.exists(new):
+        old_dir, new_dir = os.path.dirname(old), os.path.dirname(new)
+        part = new + ".part"
+        try:
+            att = os.path.join(old_dir, dbm.ATT_DIR_OLD)
+            if os.path.isdir(att):
+                shutil.copytree(att, os.path.join(new_dir, dbm.ATT_DIR), dirs_exist_ok=True)
+            bak = os.path.join(old_dir, dbm.BAK_DIR_OLD)
+            if os.path.isdir(bak):
+                nb = os.path.join(new_dir, dbm.BAK_DIR)
+                os.makedirs(nb, exist_ok=True)
+                for f in os.listdir(bak):
+                    if dbm.is_auto_backup(f):
+                        shutil.copy2(os.path.join(bak, f), os.path.join(nb, dbm.BAK_PREFIX + f[-13:]))
+            src, dst = sqlite3.connect(old, timeout=10), sqlite3.connect(part)
+            with dst:
+                src.backup(dst)
+            dst.close()
+            src.close()
+            os.replace(part, new)          # the database goes last: only a complete copy switches over
+            LOG.info("Local data copied from %s to %s (old folder kept as a safety copy)", old_dir, new_dir)
+        except Exception:
+            LOG.exception("Copying local data to the new folder failed – still using %s", old)
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            return
+    if configured:
+        settings.setValue("db_path", new)
 
 
 class MainWindow(QMainWindow):
@@ -45,7 +106,7 @@ class MainWindow(QMainWindow):
         self.user = user
         self.settings = QSettings(*SETTINGS)
         self.rebuilding = False
-        self.setWindowTitle(f"{theme.APP_NAME} — {theme.APP_TAGLINE} · {theme.ORG_SHORT}")
+        self.setWindowTitle(f"{theme.APP_NAME} · {theme.ORG_SHORT}")
         self.setWindowIcon(QIcon(app_logo_pixmap(256)))
         self.setMinimumSize(1180, 700)
         self.vos_all, self.vos, self.contracts, self.reg_rows, self.att_counts = [], [], [], [], {}
@@ -94,6 +155,12 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self, activated=lambda k=key: self.go(k))
 
         self._tray()
+        self.notifier = Notifier(self)
+        self.notifier.changed.connect(self._update_bell)
+        self.notify_panel = None
+        self.db_probe = runtime.PathProbe(lambda: self.db.path)
+        self._last_tick = time.time()
+        self._resume_tries = 0
         self.sync_timer = QTimer(self)
         self.sync_timer.timeout.connect(self._check_external)
         self.sync_timer.start(4000)
@@ -121,9 +188,10 @@ class MainWindow(QMainWindow):
         brand.addWidget(self.logo)
         bt = QVBoxLayout()
         bt.setSpacing(0)
-        self.brand_t = QLabel(theme.APP_NAME)
+        self.brand_t = QLabel(theme.APP_SHORT)
         self.brand_t.setObjectName("BrandTitle")
-        self.brand_s = QLabel(f"{theme.ORG_SHORT} · VO Monitor")
+        self.brand_s = QLabel(theme.APP_SHORT_SUB)
+        self.brand_t.setToolTip(theme.APP_NAME)
         self.brand_s.setObjectName("BrandSub")
         bt.addWidget(self.brand_t)
         bt.addWidget(self.brand_s)
@@ -210,6 +278,9 @@ class MainWindow(QMainWindow):
         hl.addWidget(fb)
         self.f_year.currentIndexChanged.connect(self.apply_filter)
         self.f_proj.currentIndexChanged.connect(self.apply_filter)
+        self.bell = BellButton()
+        self.bell.clicked.connect(self.open_notifications)
+        hl.addWidget(self.bell)
         self.theme_btn = QToolButton()
         self.theme_btn.setIcon(glyph_icon("moon" if theme.MODE == "light" else "sun", theme.LINK, 32))
         self.theme_btn.setIconSize(self.theme_btn.iconSize() * 1.2)
@@ -231,7 +302,7 @@ class MainWindow(QMainWindow):
             b.setText("" if not collapsed else f"  {b._label}".replace("&", "&&"))
         for w in (self.brand_t, self.brand_s, self.db_lbl, *self.sec_lbls):
             w.setVisible(collapsed)
-        self.user_chip.setVisible(collapsed)
+        self.user_chip.setVisible(collapsed and bool(self.user))
         self.settings.setValue("sidebar_collapsed", not collapsed)
         if not animate:
             self.sidebar.setFixedWidth(target)
@@ -251,13 +322,15 @@ class MainWindow(QMainWindow):
         self.tray = QSystemTrayIcon(QIcon(app_logo_pixmap(64)), self)
         self.tray.setToolTip(f"{theme.APP_NAME} – VO Monitor")
         m = QMenu()
-        m.addAction("Open AquaVO", self._raise)
+        m.addAction("Open WSP VO Management System", self._raise)
+        m.addAction("Notifications", lambda: (self._raise(), QTimer.singleShot(150, self.open_notifications)))
         m.addAction("Overdue VOs", lambda: (self._raise(), self.go("queues"), self.pages["queues"].show_queue("overdue")))
         m.addSeparator()
         m.addAction("Exit", self.close)
         self.tray.setContextMenu(m)
         self.tray.activated.connect(lambda r: self._raise() if r == QSystemTrayIcon.Trigger else None)
-        self.tray.messageClicked.connect(lambda: (self._raise(), self.go("queues"), self.pages["queues"].show_queue("overdue")))
+        # clicking a Windows notification opens the bell panel
+        self.tray.messageClicked.connect(lambda: (self._raise(), QTimer.singleShot(150, self.open_notifications)))
         if QSystemTrayIcon.isSystemTrayAvailable():
             self.tray.show()
 
@@ -265,6 +338,32 @@ class MainWindow(QMainWindow):
         self.showNormal() if self.isMinimized() else self.show()
         self.raise_()
         self.activateWindow()
+
+    # ------------------------------------------------------------------ notifications
+    def _update_bell(self):
+        n = self.notifier.unread()
+        self.bell.set_count(n)
+        self.tray.setToolTip(f"{theme.APP_NAME}" + (f" – {n} unread alert{'s' if n != 1 else ''}" if n else ""))
+        if self.notify_panel is not None and self.notify_panel.isVisible():
+            self.notify_panel.populate()
+
+    def open_notifications(self):
+        if self.notify_panel is None:
+            self.notify_panel = NotificationPanel(self, self.notifier)
+        if self.notify_panel.isVisible():
+            self.notify_panel.hide()
+            return
+        self.notify_panel.show_under(self.bell)
+
+    def notify_popup(self, title, body, force_windows=False):
+        """Windows notification when the program is in the background; a small in-window
+        message when the user is already looking at it."""
+        tray_ok = QSystemTrayIcon.isSystemTrayAvailable() and self.tray.isVisible()
+        if tray_ok and (force_windows or not self.isActiveWindow()):
+            self.tray.showMessage(title, body, QIcon(app_logo_pixmap(64)), 12000)
+        else:
+            self.toast(f"{title} – see the bell for details", kind="info", ms=6000)
+        runtime.LOG.info("Notification: %s", title)
 
     # ------------------------------------------------------------------ roles
     def role(self):
@@ -306,6 +405,8 @@ class MainWindow(QMainWindow):
         self.b_new.setVisible(self.can_edit())
         if publish and self.db.get_meta("web_auto") == "1" and self.db.get_meta("web_folder"):
             self.web_timer.start(1500)
+        if self.notifier.ready:   # pop up only for changes made on another PC; own edits just update the bell
+            self.notifier.check(toast=external)
 
     def reload_later(self):
         QTimer.singleShot(0, self.reload)
@@ -360,9 +461,10 @@ class MainWindow(QMainWindow):
         if u:
             self.user_chip.setText(f"<b>{u.get('full_name') or u['username']}</b><br><span style='color:#7DD3FC'>{u['role']}</span>")
         else:
-            self.user_chip.setText(f"<b>{dbm.current_user()}</b><br><span style='color:#7DD3FC'>Windows account</span>")
+            self.user_chip.setText("")
+        self.user_chip.setVisible(bool(u) and self.sidebar.width() >= SIDEBAR_W - 10)
         self.user_chip.setTextFormat(Qt.RichText)
-        self.db_lbl.setText(f"● {len(self.vos_all)} VOs · {os.path.basename(self.db.path)}<br>v{theme.VERSION}")
+        self.db_lbl.setText(f"● {len(self.vos_all)} VOs · v{theme.VERSION}")
         self.db_lbl.setTextFormat(Qt.RichText)
         self.db_lbl.setToolTip(self.db.path)
 
@@ -370,12 +472,40 @@ class MainWindow(QMainWindow):
         return next((v for v in self.vos_all if v.get("id") == vid), None)
 
     def _check_external(self):
+        now = time.time()
+        gap, self._last_tick = now - self._last_tick, now
+        if gap > 30:                      # timer was frozen: Windows slept / hibernated
+            self._after_resume(gap)
+            return
+        if not self.db_probe.poll():      # shared folder not answering – never block the window on it
+            return
         dv = self.db.data_version()
-        if dv != self._data_version and dv != -1:
+        if dv != self._data_version and dv != -1 and not QApplication.activeModalWidget():
+            external = self._data_version is not None
             self._data_version = dv
-            if not QApplication.activeModalWidget():
-                self.reload(publish=False)
+            self.reload(publish=False, external=True)
+            if external:
                 self.toast("Updated with changes made on another PC", kind="sync")
+
+    def _after_resume(self, gap):
+        LOG.info("Resumed after %.0f s asleep", gap)
+        ensure_windows_on_screen()
+        self._resume_tries = 0
+        QTimer.singleShot(2500, self._reconnect_db)   # give Wi-Fi / VPN / shared drive a moment
+
+    def _reconnect_db(self):
+        """Fresh database connection after sleep (a network-share handle can go stale)."""
+        if self.rebuilding or not self.isVisible():
+            return
+        self._resume_tries += 1
+        if runtime.reachable(self.db.path, 2.0) and self.db.reconnect():
+            LOG.info("Database reconnected after resume")
+            self._data_version = None     # next sync tick reloads (when no dialog is open)
+            return
+        if self._resume_tries < 12:       # keep trying for about a minute
+            QTimer.singleShot(5000, self._reconnect_db)
+        else:
+            LOG.warning("Database folder still not reachable after resume: %s", self.db.path)
 
     # ------------------------------------------------------------------ navigation
     def go(self, key):
@@ -459,8 +589,8 @@ class MainWindow(QMainWindow):
                 info(self, "Up to date", f"You have the latest version ({theme.VERSION}).", kind="success")
             return
         v, path = u
-        if ask(self, "Update available", f"AquaVO <b>{v}</b> is available (you have {theme.VERSION}).<br>"
-               "Install it now? AquaVO will close and restart after the update.", yes="Install update"):
+        if ask(self, "Update available", f"WSP VO Management System <b>{v}</b> is available (you have {theme.VERSION}).<br>"
+               "Install it now? WSP VO Management System will close and restart after the update.", yes="Install update"):
             updater.launch_installer(path)
             self.close()
 
@@ -500,15 +630,10 @@ class MainWindow(QMainWindow):
 
     def startup_checks(self):
         if self.db.count() == 0 and self.can_edit():
+            self.notifier.check(toast=False)
             QTimer.singleShot(300, self._welcome)
             return
-        if self.settings.value("notify", True, type=bool):
-            over = sum(1 for v in self.vos_all if v["_overdue"])
-            ret = sum(1 for v in self.vos_all if v["_ret_pmu"])
-            if over or ret:
-                self.tray.showMessage(f"{theme.APP_NAME} – action needed",
-                                      f"{over} VO(s) overdue (> {logic.OVERDUE_DAYS} days) · {ret} returned to PMU while signing. "
-                                      "Click to see them.", QIcon(app_logo_pixmap(64)), 9000)
+        self.notifier.check(toast=True)      # daily summary + anything new since last time
         QTimer.singleShot(1500, lambda: self.check_updates(quiet=True))
 
     def _welcome(self):
@@ -527,18 +652,49 @@ class MainWindow(QMainWindow):
             self.toast_w.reposition()
 
     def closeEvent(self, e):
-        for p in self.pages.values():
-            for dt in p.findChildren(QWidget):
-                if hasattr(dt, "save_state") and hasattr(dt, "table_id"):
-                    dt.save_state()
+        final = not self.rebuilding
+        if final:
+            LOG.info("Closing")
+            runtime.exit_guard(15)        # whatever happens below, the program ends
+        try:
+            for p in self.pages.values():
+                for dt in p.findChildren(QWidget):
+                    if hasattr(dt, "save_state") and hasattr(dt, "table_id"):
+                        dt.save_state()
+        except Exception:
+            LOG.exception("Saving table layout failed")
         self.sync_timer.stop()
-        self.tray.hide()
-        if not self.rebuilding:
-            self.db.rolling_backup()
-            if self.db.get_meta("web_auto") == "1" and self.web_timer.isActive():
-                self.publish_web(quiet=True)
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        if final:
+            try:
+                folder = self.db.get_meta("web_folder")
+                if (self.db.get_meta("web_auto") == "1" and self.web_timer.isActive()
+                        and runtime.reachable(folder, 2.0)):
+                    self.web_timer.stop()
+                    self.publish_web(quiet=True)
+            except Exception:
+                LOG.exception("Publishing web dashboard on close failed")
+            self._backup_on_close(8)
             self.db.close()
-        super().closeEvent(e)
+        e.accept()
+        if final:
+            QTimer.singleShot(0, QApplication.quit)
+
+    def _backup_on_close(self, seconds):
+        """Daily backup on a worker thread – a shared folder that stopped answering (e.g. after
+        sleep) can delay closing by a few seconds at most, never stop it."""
+        path = self.db.path
+        if not runtime.reachable(path, 2.0):
+            LOG.warning("Database folder not reachable – daily backup skipped")
+            return
+        t = threading.Thread(target=Database.rolling_backup_of, args=(path,), daemon=True)
+        t.start()
+        t.join(seconds)
+        if t.is_alive():
+            LOG.warning("Daily backup did not finish within %ss – skipped", seconds)
 
 
 class Controller:
@@ -560,6 +716,7 @@ class Controller:
         splash.show()
         splash.showMessage("  Opening database…", Qt.AlignBottom | Qt.AlignLeft, Qt.white)
         self.app.processEvents()
+        migrate_local_data(s)
         path = os.environ.get("AQUAVO_DB") or s.value("db_path", "") or default_db_path()
         try:
             self.db = Database(path)
@@ -609,6 +766,7 @@ class Controller:
                 cb.setCurrentIndex(i)
         self.win.go(page)
         self.win.show()
+        self.win.notifier.check(toast=False)
         old.close()
         old.deleteLater()
 
@@ -623,25 +781,72 @@ class Controller:
         self.rebuild()
 
 
+def _register_app_id():
+    """Give the AppUserModelID a friendly name + icon so Windows notifications show
+    'WSP VO Management System' instead of the raw id."""
+    try:
+        import winreg
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        ico = os.path.join(base, "assets", "AquaVO.ico")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf"Software\Classes\AppUserModelId\{theme.APP_ID}") as k:
+            winreg.SetValueEx(k, "DisplayName", 0, winreg.REG_SZ, theme.APP_NAME)
+            if os.path.exists(ico):
+                winreg.SetValueEx(k, "IconUri", 0, winreg.REG_SZ, ico)
+    except Exception:
+        pass
+
+
+def ensure_windows_on_screen():
+    """After sleep / undocking a monitor can disappear: bring every open window (and any open
+    dialog, which blocks the main window's X button until it is closed) back where it can be seen."""
+    from PySide6.QtCore import QPoint
+    from PySide6.QtGui import QGuiApplication
+    try:
+        prim = QGuiApplication.primaryScreen().availableGeometry()
+        for w in QApplication.topLevelWidgets():
+            if not w.isVisible() or w.isMinimized() or w.windowType() not in (Qt.Window, Qt.Dialog):
+                continue
+            g = w.frameGeometry()
+            if QGuiApplication.screenAt(QPoint(g.center().x(), g.top() + 12)) is None:
+                LOG.info("Moving window '%s' back on screen", w.windowTitle())
+                w.move(prim.center().x() - g.width() // 2, max(prim.top(), prim.center().y() - g.height() // 2))
+        m = QApplication.activeModalWidget()
+        if m is not None:
+            m.raise_()
+            m.activateWindow()
+    except Exception:
+        LOG.exception("ensure_windows_on_screen failed")
+
+
 def run():
+    runtime.setup_logging(theme.VERSION)
     if sys.platform == "win32":
         try:
             import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("NWSDB.AquaVO.1")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(theme.APP_ID)
         except Exception:
             pass
+        _register_app_id()
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication(sys.argv)
-    app.setApplicationName(theme.APP_NAME)
+    app.setApplicationName("AquaVO")  # internal id, keeps existing settings
+    # (no setApplicationDisplayName: Qt would append " - <name>" to every window title)
     app.setOrganizationName("NWSDB")
     app.setStyle("Fusion")
     app.setFont(QFont("Segoe UI", 10))
     app.setWindowIcon(QIcon(app_logo_pixmap(256)))
     app.setQuitOnLastWindowClosed(True)
     theme.detect_icon_font()
+    app.screenRemoved.connect(lambda _s: QTimer.singleShot(1500, ensure_windows_on_screen))
+    app.primaryScreenChanged.connect(lambda _s: QTimer.singleShot(1500, ensure_windows_on_screen))
     ctrl = Controller(app)
     if not ctrl.start():
         return 0
+    hang = runtime.HangWatch(45)
+    beat = QTimer(app)
+    beat.timeout.connect(hang.tick)
+    beat.start(2000)
+    hang.start()
     w = ctrl.win
     if "--import" in sys.argv:
         w.import_excel(sys.argv[sys.argv.index("--import") + 1])
@@ -650,4 +855,7 @@ def run():
         page = sys.argv[sys.argv.index("--page") + 1] if "--page" in sys.argv else "dashboard"
         w.go(page)
         QTimer.singleShot(3000, lambda: (w.grab().save(out), app.quit()))
-    return app.exec()
+    code = app.exec()
+    LOG.info("Exited normally")
+    runtime.exit_guard(10)   # never linger in the background after the window is gone
+    return code

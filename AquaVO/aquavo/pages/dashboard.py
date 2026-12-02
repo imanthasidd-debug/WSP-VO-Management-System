@@ -114,8 +114,12 @@ class DashboardPage(QWidget):
         self.c_backlog = base_chart()
         c7 = Card("Backlog Trend", "Open (not yet GM-approved) VOs at the end of each week – going down is good.")
         c7.lay.addWidget(chart_view(self.c_backlog, 280))
-        self.c_value = base_chart()
-        c8 = Card("Cumulative Approved Value", "LKR million approved by GM, week by week.")
+        self.c_value = base_chart(legend=False)
+        c8 = Card("Value Awaiting Approval by Stage",
+                  "LKR million of submitted value not yet approved by GM, by current file status – click a bar.")
+        self.value_total = QLabel()
+        self.value_total.setTextFormat(Qt.RichText)
+        c8.head.addWidget(self.value_total)
         c8.lay.addWidget(chart_view(self.c_value, 280))
         g.addWidget(c7, 2, 0)
         g.addWidget(c8, 2, 1)
@@ -143,7 +147,7 @@ class DashboardPage(QWidget):
         c6.lay.addWidget(self.proj_view)
         g.addWidget(c6, 5, 0, 1, 2)
 
-        act = Card("Recent Activity", "Latest changes made in AquaVO (double-click to open the VO).")
+        act = Card("Recent Activity", "Latest changes made in WSP VO Management System (double-click to open the VO).")
         self.activity = QListWidget()
         self.activity.setStyleSheet("QListWidget { border: none; background: transparent; }"
                                     "QListWidget::item { padding: 6px; }")
@@ -211,7 +215,7 @@ class DashboardPage(QWidget):
             _, lo, hi = bins[i]
             self.main.drill(f"Pending {bins[i][0]} days", lambda v, lo=lo, hi=hi: v["_age"] is not None and lo <= v["_age"] <= hi)
         bar_chart(self.c_age, list(hist.keys()), [("Within limit", ok, theme.ACCENT), ("Overdue", bad, theme.DANGER)],
-                  stacked=True, value_title="No. of VOs", on_click=age_click)
+                  stacked=True, value_title="No. of VOs", on_click=age_click, legend_totals=True)
 
         y = self.main.global_year()
         rec, voc, appr = logic.monthly_summary(vos, y)
@@ -224,13 +228,29 @@ class DashboardPage(QWidget):
                                 logic.to_date(v.get(key))))
         bar_chart(self.c_month, MONTHS, [("Received", rec, theme.PRIMARY), ("Taken to VOC", voc, theme.AMBER),
                                          ("Approved by GM", appr, theme.SUCCESS)], value_title="No. of VOs",
-                  on_click=month_click)
+                  on_click=month_click, legend_totals=True)
 
-        labels, open_n, appr_val = logic.backlog_trend(vos, y)
+        labels, open_n, _ = logic.backlog_trend(vos, y)
         cats = [f"{d:%d %b}" if y else f"{d:%b %y}" for d in labels]
-        line_chart(self.c_backlog, cats, [("Open VOs", open_n, theme.INFO)], value_title="Open VOs")
-        line_chart(self.c_value, cats, [("Approved value (LKR Mn)", appr_val, theme.SUCCESS)], value_title="LKR Mn",
-                   value_fmt=lambda v: f"{v:,.1f} Mn")
+        line_chart(self.c_backlog, cats, [("Open VOs", open_n, theme.INFO)], value_title="Open VOs",
+                   end_fmt=lambda v: f"{v:,.0f} open")
+
+        pv = [(s, a, n) for s, (a, n) in logic.pending_value_by_status(vos).items() if n][::-1]
+        stages = [s for s, _, _ in pv] or ["–"]
+        mn = [a / 1e6 for _, a, _ in pv]
+        self.value_total.setText(
+            f"<span style='color:{theme.MUTED}'>Total&nbsp;</span><b style='color:{theme.TITLE}'>"
+            f"LKR {sum(a for _, a, _ in pv) / 1e6:,.1f} Mn</b><span style='color:{theme.MUTED}'>"
+            f" · {sum(n for _, _, n in pv)} VOs</span>")
+        # one series per stage, so every bar can carry its status colour
+        sets = [(s, [mn[i] if j == i else 0 for j in range(len(pv))], logic.STATUS_COLORS.get(s, theme.PURPLE))
+                for i, (s, _, _) in enumerate(pv)] or [("–", [0], theme.PURPLE)]
+        bar_chart(self.c_value, stages, sets, stacked=True, horizontal=True, legend=False, labels="total",
+                  end_labels=[f"{a / 1e6:,.1f} Mn · {n} VO{'s' if n != 1 else ''}" for _, a, n in pv] or [""],
+                  headroom=1.5, value_title="LKR Mn", value_fmt=lambda v: f"LKR {v:,.1f} Mn",
+                  tip_categories=[f"{s} · {n} VO{'s' if n != 1 else ''}" for s, _, n in pv] or None,
+                  on_click=lambda i, _s: pv and self.main.drill(
+                      f"Awaiting approval · {pv[i][0]}", lambda v, s=pv[i][0]: v["_status"] == s))
 
         sd = logic.stage_durations(vos)
         names = list(sd.keys())[::-1]
@@ -241,8 +261,8 @@ class DashboardPage(QWidget):
             a, b = next((x[1], x[2]) for x in logic.STAGE_SPANS if x[0] == label)
             self.main.drill(f"{label} (slowest first)", lambda v, a=a, b=b: bool(logic.to_date(v.get(a)) and logic.to_date(v.get(b))),
                             sort_key=lambda v, a=a, b=b: -((logic.to_date(v.get(b)) - logic.to_date(v.get(a))).days))
-        bar_chart(self.c_stage, names, [("Average days", vals, theme.PURPLE)], horizontal=True, label_values=True,
-                  fmt="@value d", on_click=stage_click, value_fmt=lambda v: f"{v:.1f} days")
+        bar_chart(self.c_stage, names, [("Average days", vals, theme.PURPLE)], horizontal=True, headroom=1.25,
+                  label_fmt=lambda v: f"{v:.1f} d", on_click=stage_click, value_fmt=lambda v: f"{v:.1f} days")
 
         self.p_type.set_data(logic.type_counts(vos))
 
@@ -261,7 +281,7 @@ class DashboardPage(QWidget):
                             ((v["_status"] == logic.APPROVED) == a))
         bar_chart(self.c_proj, projects, [("Approved by GM", [r["approved_n"] for r in ps], theme.SUCCESS),
                                           ("In progress", [r["pending_n"] for r in ps], theme.AMBER)],
-                  stacked=True, horizontal=True, label_values=True, fmt="@value", on_click=proj_click)
+                  stacked=True, horizontal=True, on_click=proj_click, legend_totals=True)
         self._activity()
 
     def _activity(self):
@@ -288,7 +308,7 @@ class DashboardPage(QWidget):
     def _snapshot(self):
         from PySide6.QtWidgets import QFileDialog
         path, _ = QFileDialog.getSaveFileName(self, "Save dashboard image",
-                                              f"AquaVO Dashboard {date.today():%Y-%m-%d}.png", "PNG image (*.png)")
+                                              f"WSP VO Dashboard {date.today():%Y-%m-%d}.png", "PNG image (*.png)")
         if path:
             self.grab_image().save(path, "PNG")
             self.main.toast("Dashboard image saved", open_path=path)

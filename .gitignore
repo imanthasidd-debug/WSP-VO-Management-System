@@ -1,0 +1,13 @@
+# Build output – recreate with AquaVO\build.ps1 (installers belong in GitHub Releases, not in git)
+AquaVO/build/
+AquaVO/dist/
+AquaVO/Output/*.exe
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Temporary files written while building / saving
+*.part
+*.tmp
+~$*

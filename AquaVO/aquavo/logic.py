@@ -356,6 +356,17 @@ def age_histogram(vos):
     return counts
 
 
+def pending_value_by_status(vos):
+    """(submitted LKR, number of VOs) not yet approved by GM, per current file status in workflow order."""
+    out = OrderedDict((s, [0.0, 0]) for s in STATUS_ORDER if s != APPROVED)
+    for v in vos:
+        acc = out.get(v["_status"])
+        if acc is not None:
+            acc[0] += to_num(v.get("amt_lkr")) or 0.0
+            acc[1] += 1
+    return OrderedDict((s, (a, n)) for s, (a, n) in out.items())
+
+
 def type_counts(vos):
     c = Counter(v["_type"] or "Other" for v in vos)
     return OrderedDict(c.most_common())

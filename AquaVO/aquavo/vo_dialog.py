@@ -305,7 +305,7 @@ class VODialog(AppDialog):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(4, 10, 4, 4)
         card = Card("Documents", "Scanned letters, BOQ sheets, approvals… Files are copied into the shared "
-                    "'AquaVO Attachments' folder next to the database. Drag files here or use Add.")
+                    "'WSP VO Attachments' folder next to the database. Drag files here or use Add.")
         self.att_list = QListWidget()
         self.att_list.setIconSize(self.att_list.iconSize() * 1.4)
         self.att_list.setAcceptDrops(True)

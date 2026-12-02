@@ -73,13 +73,15 @@ class ProjectsPage(QWidget):
             a = series == "Approved"
             self.main.drill(f"{p} · {series}", lambda v, p=p, a=a: v.get("project") == p and ((v["_status"] == logic.APPROVED) == a))
         bar_chart(self.c_val, names,
-                  [("Approved", [round(r["approved"] / 1e6, 1) for r in ps_sorted], theme.SUCCESS),
-                   ("Pending", [round(r["pending"] / 1e6, 1) for r in ps_sorted], theme.AMBER)],
-                  stacked=True, horizontal=True, on_click=val_click, value_fmt=lambda v: f"LKR {v:,.1f} Mn")
+                  [("Approved", [r["approved"] / 1e6 for r in ps_sorted], theme.SUCCESS),
+                   ("Pending", [r["pending"] / 1e6 for r in ps_sorted], theme.AMBER)],
+                  stacked=True, horizontal=True, on_click=val_click, value_fmt=lambda v: f"LKR {v:,.1f} Mn",
+                  label_fmt=lambda v: f"{v:,.1f}", total_fmt=lambda v: f"{v:,.1f} Mn", legend_totals=True,
+                  headroom=1.25)
         cyc = sorted([r for r in ps if r["avg_cycle"]], key=lambda r: r["avg_cycle"])
         cnames = [r["project"] for r in cyc]
         bar_chart(self.c_cycle, cnames, [("Avg days", [round(r["avg_cycle"]) for r in cyc], theme.PRIMARY)],
-                  horizontal=True, label_values=True, fmt="@value",
+                  horizontal=True, label_fmt=lambda v: f"{v:,.0f} d", headroom=1.2,
                   on_click=lambda i, s: self.main.drill(f"{cnames[i]} · approved", lambda v, p=cnames[i]: v.get("project") == p
                                                         and v["_status"] == logic.APPROVED),
                   value_fmt=lambda v: f"{v:.0f} days")

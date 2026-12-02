@@ -95,7 +95,7 @@ class WeeklyPage(QWidget):
         weeks = [str(i) for i in range(1, 53)]
         sparse = [str(i) if (i - 1) % 4 == 0 else "​" * i for i in range(1, 53)]
         bar_chart(self.c_week, sparse, [("Files received", rec, theme.PRIMARY), ("Taken to VOC", voc, theme.AMBER)],
-                  value_title="No. of VOs (week number below)", on_click=self._drill_week,
+                  value_title="No. of VOs (week number below)", on_click=self._drill_week, legend_totals=True,
                   tip_categories=[f"Week {i} of {y}" for i in range(1, 53)])
         line_chart(self.c_cum, weeks, [("Received (cumulative)", list(accumulate(rec)), theme.PRIMARY),
                                        ("Taken to VOC (cumulative)", list(accumulate(voc)), theme.AMBER),

@@ -1,4 +1,4 @@
-# Builds AquaVO.exe and (if Inno Setup is installed) the Windows installer.
+# Builds "WSP VO Management System.exe" and (if Inno Setup is installed) the Windows installer.
 # Usage:  powershell -ExecutionPolicy Bypass -File build.ps1
 #
 # Optional code signing (removes the "Windows protected your PC" warning on other PCs):
@@ -15,7 +15,7 @@ Write-Host "Generating icons..." -ForegroundColor Cyan
 python tools\make_icon.py
 
 if (Test-Path dist) { Remove-Item -Recurse -Force dist }
-Write-Host "Building AquaVO.exe..." -ForegroundColor Cyan
+Write-Host "Building WSP VO Management System.exe..." -ForegroundColor Cyan
 python -m PyInstaller --noconfirm --clean AquaVO.spec
 
 function Sign-File($path) {
@@ -24,10 +24,10 @@ function Sign-File($path) {
                 Sort-Object FullName -Descending | Select-Object -First 1
     if (-not $signtool) { Write-Host "signtool.exe not found (install the Windows SDK) - skipping signing" -ForegroundColor Yellow; return }
     & $signtool.FullName sign /f $env:AQUAVO_SIGN_PFX /p $env:AQUAVO_SIGN_PASS /fd SHA256 `
-        /tr http://timestamp.digicert.com /td SHA256 /d "AquaVO" $path
+        /tr http://timestamp.digicert.com /td SHA256 /d "WSP VO Management System" $path
     Write-Host "Signed $path" -ForegroundColor Green
 }
-Sign-File "dist\AquaVO\AquaVO.exe"
+Sign-File "dist\WSP VO Management System\WSP VO Management System.exe"
 
 $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
           "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
@@ -35,8 +35,8 @@ $iscc = @("$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",
 if ($iscc) {
     Write-Host "Building installer..." -ForegroundColor Cyan
     & $iscc /Q installer\AquaVO.iss
-    Get-ChildItem Output\AquaVO-Setup-*.exe | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object { Sign-File $_.FullName }
+    Get-ChildItem "Output\WSP VO Management System Setup *.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1 | ForEach-Object { Sign-File $_.FullName }
     Write-Host "Installer ready in .\Output" -ForegroundColor Green
 } else {
-    Write-Host "Inno Setup 6 not found - skipped installer. The app is in dist\AquaVO\AquaVO.exe" -ForegroundColor Yellow
+    Write-Host "Inno Setup 6 not found - skipped installer. The app is in 'dist\WSP VO Management System'" -ForegroundColor Yellow
 }

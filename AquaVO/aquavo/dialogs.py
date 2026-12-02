@@ -329,7 +329,7 @@ def _import_job(worker, db_path, res, mode, include_reg, user):
 
 class ImportWizard(AppDialog):
     def __init__(self, main, path=None):
-        super().__init__(main, "Import from Excel", "Bring VOs from your existing workbook into AquaVO",
+        super().__init__(main, "Import from Excel", "Bring VOs from your existing workbook into WSP VO Management System",
                          icon="import", key="import", size=(900, 640))
         self.main = main
         self.res = None
@@ -339,7 +339,7 @@ class ImportWizard(AppDialog):
         # page 0 – choose
         p0 = QWidget()
         l0 = QVBoxLayout(p0)
-        c = Card("1 · Choose the workbook", "Supports .xlsm and .xlsx. AquaVO reads the tracker sheet (header "
+        c = Card("1 · Choose the workbook", "Supports .xlsm and .xlsx. WSP VO Management System reads the tracker sheet (header "
                  "'VO Received by WSP Date' in A1, e.g. '26 Variation') and every yearly 'VO REGISTER' sheet.")
         row = QHBoxLayout()
         self.path_edit = QLineEdit()
@@ -769,8 +769,8 @@ class UserEditDialog(AppDialog):
 
 class UsersDialog(AppDialog):
     def __init__(self, main):
-        super().__init__(main, "Users & Access", "When at least one active user exists, AquaVO asks everyone to "
-                         "sign in. With no users, everyone works as their Windows account.",
+        super().__init__(main, "Users & Access", "When at least one active user exists, WSP VO Management System asks everyone to "
+                         "sign in. With no users, sign-in is off and anyone can make changes.",
                          icon="admin", key="users", size=(820, 560))
         self.main = main
         self.table = DataTable([("username", "User name", "text"), ("full_name", "Full name", "text"),
@@ -780,7 +780,7 @@ class UsersDialog(AppDialog):
         self.table.activated.connect(lambda r: self._edit(r))
         self.body.addWidget(self.table, 1)
         note = Banner("info")
-        note.set_text("Sign-in controls who can change data inside AquaVO. It does not encrypt the database file – "
+        note.set_text("Sign-in controls who can change data inside WSP VO Management System. It does not encrypt the database file – "
                       "protect the shared folder with Windows permissions as well.")
         self.body.addWidget(note)
         self.add_button("Add user", "add", slot=lambda: self._edit(None), left=True)
@@ -802,7 +802,7 @@ class UsersDialog(AppDialog):
 
     def _edit(self, u):
         if not self.main.db.users_enabled() and u is None:
-            info(self, "First user", "The first user you add should be an <b>Admin</b>. After saving, AquaVO will ask "
+            info(self, "First user", "The first user you add should be an <b>Admin</b>. After saving, WSP VO Management System will ask "
                  "for sign-in the next time it starts.")
         d = UserEditDialog(self, self.main.db, u)
         if d.exec():

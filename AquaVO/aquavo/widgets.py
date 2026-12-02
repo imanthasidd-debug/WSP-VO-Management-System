@@ -1,6 +1,10 @@
 """Reusable UI building blocks: cards, KPI tiles, smart tables, delegates, charts, timelines."""
 from __future__ import annotations
 
+import logging
+import math
+import os
+import time
 from datetime import date, timedelta
 
 from PySide6.QtCharts import (QAbstractBarSeries, QBarCategoryAxis, QBarSeries, QBarSet, QChart,
@@ -9,17 +13,19 @@ from PySide6.QtCharts import (QAbstractBarSeries, QBarCategoryAxis, QBarSeries, 
 from PySide6.QtCore import (QAbstractTableModel, QDate, QEasingCurve, QEvent, QMargins, QModelIndex,
                             QPointF, QPropertyAnimation, QRectF, QSettings, QSortFilterProxyModel, Qt,
                             QSize, QTimer, Signal)
-from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QIcon, QKeySequence, QLinearGradient,
-                           QPainter, QPainterPath, QPen, QPixmap, QShortcut)
+from PySide6.QtGui import (QBrush, QColor, QCursor, QFont, QFontMetricsF, QIcon, QKeySequence,
+                           QLinearGradient, QPainter, QPainterPath, QPen, QPixmap, QShortcut)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QDateEdit, QFrame,
-                               QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QHBoxLayout,
+                               QGraphicsDropShadowEffect, QGraphicsOpacityEffect, QGraphicsView, QHBoxLayout,
                                QHeaderView, QLabel, QMenu, QPushButton, QSizePolicy, QStyle,
                                QStyledItemDelegate, QTableView, QToolButton, QToolTip, QVBoxLayout,
                                QWidget)
 
 from . import logic, theme
 
-SETTINGS = ("NWSDB", "AquaVO")
+# Per-PC settings key (registry HKCU\Software\NWSDB\AquaVO – internal name kept so existing settings
+# survive the rename). AQUAVO_SETTINGS lets tests use a separate, throw-away key.
+SETTINGS = ("NWSDB", os.environ.get("AQUAVO_SETTINGS") or "AquaVO")
 
 
 def ufont(size: float, weight=None) -> QFont:
@@ -131,9 +137,9 @@ def splash_pixmap(w=560, h=320) -> QPixmap:
         p.drawPath(wave)
     p.drawPixmap(40, 64, app_logo_pixmap(120))
     p.setPen(QColor("white"))
-    f = ufont(30, QFont.Bold)
+    f = ufont(19, QFont.Bold)
     p.setFont(f)
-    p.drawText(QRectF(184, 70, w - 200, 56), Qt.AlignLeft | Qt.AlignVCenter, theme.APP_NAME)
+    p.drawText(QRectF(184, 56, w - 200, 68), Qt.AlignLeft | Qt.AlignBottom | Qt.TextWordWrap, theme.APP_NAME)
     p.setPen(QColor("#7DD3FC"))
     p.setFont(ufont(11, QFont.DemiBold))
     p.drawText(QRectF(186, 124, w - 200, 24), Qt.AlignLeft, theme.APP_TAGLINE)
@@ -317,6 +323,7 @@ class Toast(QFrame):
         self.setGraphicsEffect(self.eff)
         self.anim = QPropertyAnimation(self.eff, b"opacity", self)
         self.anim.setDuration(260)
+        self.anim.finished.connect(self._anim_done)
         self.hide()
         self.timer = QTimer(self)
         self.timer.setSingleShot(True)
@@ -346,12 +353,11 @@ class Toast(QFrame):
         self.anim.stop()
         self.anim.setStartValue(1.0)
         self.anim.setEndValue(0.0)
-        try:
-            self.anim.finished.disconnect()
-        except Exception:
-            pass
-        self.anim.finished.connect(lambda: self.hide() if self.eff.opacity() < 0.05 else None)
         self.anim.start()
+
+    def _anim_done(self):
+        if self.eff.opacity() < 0.05:
+            self.hide()
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +933,284 @@ class ChartView(QChartView):
         self.setMinimumHeight(min_h)
         self.setStyleSheet("background: transparent;")
         self.setMouseTracking(True)
+        # value labels are painted over the whole chart, so any change repaints all of it
+        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        paint_value_labels(painter, self.chart())
+
+
+# ---------------------------------------------------------------------------
+# value labels painted on top of charts (bars, line end-points, doughnut slices)
+# Labels are skipped when they would not fit, so dense charts stay readable.
+# ---------------------------------------------------------------------------
+_LOG = logging.getLogger(__name__)
+
+
+def _ink(color) -> QColor:
+    """Readable text colour on top of a filled shape."""
+    c = QColor(color)
+    lum = (0.299 * c.red() + 0.587 * c.green() + 0.114 * c.blue()) / 255
+    return QColor("#0F172A") if lum > 0.6 else QColor("white")
+
+
+def _safe_update(chart):
+    try:
+        chart._lbl_wait = False
+        chart.update()
+    except RuntimeError:      # chart already deleted
+        pass
+
+
+def _set_labels(chart, spec, key):
+    """Stores the label spec; when the data changed, labels fade in after the series animation."""
+    chart._labels = spec
+    if getattr(chart, "_lbl_key", None) != key:
+        chart._lbl_key = key
+        chart._lbl_t0 = time.monotonic()
+        chart._lbl_wait = False
+    chart.update()
+
+
+def _labels_alpha(chart) -> float:
+    if chart.animationOptions() == QChart.NoAnimation:
+        return 1.0
+    t = time.monotonic() - getattr(chart, "_lbl_t0", 0.0) - chart.animationDuration() / 1000 * 0.8
+    if t < 0:
+        if not getattr(chart, "_lbl_wait", False):
+            chart._lbl_wait = True
+            QTimer.singleShot(int(-t * 1000) + 15, lambda c=chart: _safe_update(c))
+        return 0.0
+    a = min(1.0, t / 0.22)
+    if a < 1.0:
+        QTimer.singleShot(30, lambda c=chart: _safe_update(c))
+    return a
+
+
+def paint_value_labels(p: QPainter, chart):
+    spec = getattr(chart, "_labels", None)
+    if not spec or getattr(chart, "_lbl_broken", False):
+        return
+    alpha = _labels_alpha(chart)
+    if alpha <= 0:
+        return
+    p.save()
+    try:
+        p.setRenderHint(QPainter.Antialiasing)
+        p.setRenderHint(QPainter.TextAntialiasing)
+        p.setOpacity(alpha)
+        p.setTransform(chart.sceneTransform(), True)       # paint in chart coordinates
+        {"bar": _paint_bar_labels, "line": _paint_line_labels, "pie": _paint_pie_labels}[spec["type"]](p, chart, spec)
+    except Exception:
+        chart._lbl_broken = True                              # never break the chart itself
+        _LOG.exception("Chart value labels failed")
+    finally:
+        p.restore()
+
+
+def _paint_bar_labels(p, chart, spec):
+    series = getattr(chart, "_series", None)
+    if series is None or not series.barSets():
+        return
+    horiz, stacked, n = spec["horizontal"], spec["stacked"], spec["ncat"]
+    sets = spec["sets"]
+    k = len(sets)
+    bw = series.barWidth()
+    vfmt, tfmt, ends = spec["fmt"], spec["total_fmt"], spec["end_labels"]
+    bounds = chart.rect().adjusted(2, 2, -2, -2)
+    pa = chart.plotArea()
+    f_val, f_tot = ufont(7.5, QFont.DemiBold), ufont(8, QFont.Bold)
+    fm_val, fm_tot = QFontMetricsF(f_val), QFontMetricsF(f_tot)
+    c_out, c_tot = QColor(theme.TEXT_2), QColor(theme.TITLE)
+
+    def pt(v, c):
+        return chart.mapToPosition(QPointF(v, c) if horiz else QPointF(c, v), series)
+
+    def box(a, b, c0, c1):
+        return QRectF(pt(a, c0), pt(b, c1)).normalized()
+
+    d = pt(0, 1) - pt(0, 0)
+    cat_px = abs(d.y() if horiz else d.x())
+
+    def draw(r, s, font, color):
+        p.setFont(font)
+        p.setPen(color)
+        p.drawText(r, Qt.AlignCenter, s)
+
+    if not stacked:
+        for j, (vals, color) in enumerate(sets):
+            for i, v in enumerate(vals[:n]):
+                if abs(v) < 1e-9:
+                    continue
+                c0 = i - bw / 2 + j * bw / k
+                r = box(0, v, c0, c0 + bw / k)
+                s = vfmt(v)
+                tw, th = fm_val.horizontalAdvance(s) + 2, fm_val.height()
+                ink = c_out
+                if horiz:
+                    if th > cat_px / k + 2:
+                        continue
+                    lr = QRectF(r.right() + 4, r.center().y() - th / 2, tw, th) if v > 0 else \
+                        QRectF(r.left() - 4 - tw, r.center().y() - th / 2, tw, th)
+                    if lr.right() > bounds.right() or lr.left() < bounds.left():
+                        if r.width() < tw + 8:
+                            continue
+                        lr.moveRight(r.right() - 4) if v > 0 else lr.moveLeft(r.left() + 4)
+                        ink = _ink(color)
+                else:
+                    room = cat_px * 0.96 if k == 1 else r.width() + 3
+                    if tw > room or (k > 1 and r.width() < 12):
+                        continue
+                    lr = QRectF(r.center().x() - tw / 2, r.top() - th - 1, tw, th) if v > 0 else \
+                        QRectF(r.center().x() - tw / 2, r.bottom() + 1, tw, th)
+                    if lr.top() < bounds.top() or lr.bottom() > bounds.bottom():
+                        if r.height() < th + 4:
+                            continue
+                        lr.moveTop(r.top() + 2) if v > 0 else lr.moveBottom(r.bottom() - 2)
+                        ink = _ink(color)
+                draw(lr, s, f_val, ink)
+        return
+
+    for i in range(n):
+        segs = [(vals[i] if i < len(vals) else 0.0, color) for vals, color in sets]
+        nz = [sg for sg in segs if abs(sg[0]) > 1e-9]
+        c0, c1 = i - bw / 2, i + bw / 2
+        if spec["segments"] and len(nz) >= 2:
+            acc_p = acc_n = 0.0
+            for v, color in segs:
+                if abs(v) < 1e-9:
+                    continue
+                if v > 0:
+                    a, acc_p = acc_p, acc_p + v
+                    b = acc_p
+                else:
+                    a, acc_n = acc_n, acc_n + v
+                    b = acc_n
+                r = box(a, b, c0, c1)
+                s = vfmt(v)
+                tw, th = fm_val.horizontalAdvance(s), fm_val.height()
+                if r.width() >= tw + 6 and r.height() >= th:
+                    draw(r, s, f_val, _ink(color))
+        pos_end = sum(v for v, _ in segs if v > 0)
+        neg_end = sum(v for v, _ in segs if v < 0)
+        label = (ends[i] if i < len(ends) else "") if ends is not None else (tfmt(pos_end + neg_end) if nz else "")
+        if not label:
+            continue
+        # full text first, then just the value part ("440.1 Mn · 25 VOs" -> "440.1 Mn") when space is short
+        cands = [label] + ([label.split(" · ")[0]] if " · " in label else [])
+        neg_only = pos_end <= 0 < -neg_end
+        e, z = pt(neg_end if neg_only else pos_end, i), pt(0, i)
+        th = fm_tot.height()
+        placed = None
+        if horiz:
+            if th > cat_px + 2:
+                continue
+            top = next((c for v, c in reversed(segs) if (v < 0 if neg_only else v > 0)), None)
+            for s in cands:
+                tw = fm_tot.horizontalAdvance(s) + 2
+                if neg_only:
+                    lr = QRectF(e.x() - 5 - tw, e.y() - th / 2, tw, th)
+                    if lr.left() >= pa.left():
+                        placed = (lr, s, c_tot)
+                        break
+                    lr = QRectF(z.x() + 5, e.y() - th / 2, tw, th)     # right of the zero line is empty
+                    if lr.right() <= bounds.right():
+                        placed = (lr, s, c_tot)
+                        break
+                else:
+                    lr = QRectF(e.x() + 5, e.y() - th / 2, tw, th)
+                    if lr.right() <= bounds.right():
+                        placed = (lr, s, c_tot)
+                        break
+                    if top is not None and e.x() - z.x() >= tw + 10:  # inside the end of the bar
+                        lr.moveRight(e.x() - 5)
+                        placed = (lr, s, _ink(top))
+                        break
+            if placed is None:
+                s = cands[-1]
+                tw = fm_tot.horizontalAdvance(s) + 2
+                placed = (QRectF(bounds.right() - tw, e.y() - th / 2, tw, th), s, c_tot)
+        else:
+            s = next((c for c in cands if fm_tot.horizontalAdvance(c) + 2 <= cat_px * 0.98), None)
+            if s is None:
+                continue
+            tw = fm_tot.horizontalAdvance(s) + 2
+            if neg_only:
+                lr = QRectF(e.x() - tw / 2, e.y() + 2, tw, th)
+                if lr.bottom() > bounds.bottom():
+                    lr.moveBottom(bounds.bottom())
+            else:
+                lr = QRectF(e.x() - tw / 2, e.y() - th - 2, tw, th)
+                if lr.top() < bounds.top():
+                    lr.moveTop(bounds.top())
+            placed = (lr, s, c_tot)
+        draw(placed[0], placed[1], f_tot, placed[2])
+
+
+def _paint_line_labels(p, chart, spec):
+    """A coloured value 'pill' at the last point of every line (collisions pushed apart)."""
+    lines = getattr(chart, "_lines", None) or []
+    f = ufont(8, QFont.Bold)
+    fm = QFontMetricsF(f)
+    pa = chart.plotArea()
+    items = []
+    for ls in lines:
+        vals = getattr(ls, "_vals", None)
+        if not vals:
+            continue
+        i = len(vals) - 1
+        e = chart.mapToPosition(QPointF(i, vals[i]), ls)
+        s = spec["fmt"](vals[i])
+        w, h = fm.horizontalAdvance(s) + 14, fm.height() + 4
+        r = QRectF(e.x() - w + 4, e.y() - h - 7, w, h)
+        if r.top() < pa.top():
+            r.moveTop(e.y() + 7)
+        if r.left() < pa.left():
+            r.moveLeft(pa.left())
+        items.append([r, e, s, ls.pen().color()])
+    items.sort(key=lambda it: it[0].top())
+    for a, b in zip(items, items[1:]):
+        if b[0].top() < a[0].bottom() + 2 and b[0].left() < a[0].right() and a[0].left() < b[0].right():
+            b[0].moveTop(a[0].bottom() + 2)
+    p.setFont(f)
+    for r, e, s, color in items:
+        p.setPen(QPen(QColor(theme.CARD), 1.6))
+        p.setBrush(color)
+        p.drawEllipse(e, 4, 4)
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
+        p.setPen(_ink(color))
+        p.drawText(r, Qt.AlignCenter, s)
+
+
+def _paint_pie_labels(p, chart, spec):
+    """Value inside each doughnut slice that is big enough to hold it."""
+    s = spec["series"]
+    pa = chart.plotArea()
+    rad = min(pa.width(), pa.height()) / 2
+    ro, ri = rad * s.pieSize(), rad * s.holeSize()
+    cx = pa.left() + pa.width() * s.horizontalPosition()
+    cy = pa.top() + pa.height() * s.verticalPosition()
+    rm, thick = (ro + ri) / 2, ro - ri
+    f = ufont(8.5, QFont.Bold)
+    fm = QFontMetricsF(f)
+    p.setFont(f)
+    for sl in s.slices():
+        span = sl.angleSpan()
+        if span <= 0:
+            continue
+        txt = spec["fmt"](sl)
+        tw, th = fm.horizontalAdvance(txt) + 4, fm.height()
+        a = math.radians(sl.startAngle() + span / 2)
+        sa, ca = abs(math.sin(a)), abs(math.cos(a))
+        chord = 2 * rm * math.sin(math.radians(min(span, 180)) / 2)
+        if tw * sa + th * ca > thick or tw * ca + th * sa > chord:
+            continue                                           # slice too small for its label
+        off = ro * sl.explodeDistanceFactor() if sl.isExploded() else 0
+        x, y = cx + (rm + off) * math.sin(a), cy - (rm + off) * math.cos(a)
+        p.setPen(_ink(sl.brush().color()))
+        p.drawText(QRectF(x - tw / 2, y - th / 2, tw, th), Qt.AlignCenter, txt)
 
 
 def chart_view(chart: QChart, min_h=280) -> QChartView:
@@ -1005,9 +1289,16 @@ def _bar_click(series, index, barset):
 
 
 def bar_chart(chart: QChart, categories, sets: list[tuple[str, list, str]], stacked=False,
-              horizontal=False, value_title=None, label_values=False, fmt="@value",
+              horizontal=False, value_title=None, labels="auto", label_fmt=None, total_fmt=None,
+              end_labels=None, legend_totals=False, legend=None, headroom=1.15,
               on_click=None, value_fmt=None, tip_categories=None):
-    """Creates or updates (in place, so changes animate smoothly) a bar chart."""
+    """Creates or updates (in place, so changes animate smoothly) a bar chart.
+
+    labels: "auto" – value on every bar (stacked: inside each segment when there are several, plus the
+            bar total at its end); "total" – stacked bars show only the total; "none" – no labels.
+            Labels that would not fit are left out. end_labels replaces the total text per category.
+    legend_totals: append each series' total to its legend entry, e.g. "Received (142)".
+    """
     categories = _unique([str(c) for c in categories])
     names = [s[0] for s in sets]
     kind = ("h" if horizontal else "v") + ("s" if stacked else "g") + "|" + "|".join(names)
@@ -1026,8 +1317,8 @@ def bar_chart(chart: QChart, categories, sets: list[tuple[str, list, str]], stac
         for _, values, _ in sets:
             for v in values:
                 maxv, minv = max(maxv, v), min(minv, v)
-    top = maxv * 1.15 if maxv > 0 else 1
-    bottom = minv * 1.15 if minv < 0 else 0
+    top = maxv * headroom if maxv > 0 else 1
+    bottom = minv * headroom if minv < 0 else 0
 
     series = getattr(chart, "_series", None)
     same = getattr(chart, "_kind", None) == kind and getattr(chart, "_ncat", -1) == len(categories) and series is not None
@@ -1051,14 +1342,6 @@ def bar_chart(chart: QChart, categories, sets: list[tuple[str, list, str]], stac
             bs.setBorderColor(QColor(color))
             series.append(bs)
         series.setBarWidth(0.62 if len(sets) > 1 and not stacked else 0.55)
-        if label_values:
-            series.setLabelsVisible(True)
-            series.setLabelsFormat(fmt)
-            LP = QAbstractBarSeries.LabelsPosition
-            series.setLabelsPosition(LP.LabelsOutsideEnd if not stacked else LP.LabelsCenter)
-            for bs in series.barSets():
-                bs.setLabelColor(QColor(theme.TEXT_2) if not stacked else QColor("white"))
-                bs.setLabelFont(ufont(8, QFont.DemiBold))
         chart.addSeries(series)
         cat = QBarCategoryAxis()
         cat.append(categories)
@@ -1071,7 +1354,8 @@ def bar_chart(chart: QChart, categories, sets: list[tuple[str, list, str]], stac
         style_axis(cat, grid=False)
         style_axis(val)
         if not horizontal:
-            if len(categories) > 20 and max(len(c) for c in categories) <= 3:
+            # (blank sparse labels are runs of zero-width spaces – they do not count as long labels)
+            if len(categories) > 20 and max(len(c.replace("​", "")) for c in categories) <= 3:
                 cat.setLabelsFont(ufont(7))
             elif len(categories) > 20:
                 cat.setLabelsFont(ufont(7))
@@ -1090,8 +1374,23 @@ def bar_chart(chart: QChart, categories, sets: list[tuple[str, list, str]], stac
     series._tip = tip_categories or categories
     series._on_click = on_click
     series._vfmt = value_fmt or _num_fmt
+    show_legend = len(sets) > 1 if legend is None else legend
     chart.legend().setAlignment(Qt.AlignBottom)
-    chart.legend().setVisible(len(sets) > 1)
+    chart.legend().setVisible(show_legend)
+    lf = label_fmt or _num_fmt
+    tf = total_fmt or lf
+    if show_legend:
+        for mk, (name, values, _) in zip(chart.legend().markers(series), sets):
+            mk.setLabel(f"{name}  ({tf(sum(values))})" if legend_totals else name)
+    if labels == "none":
+        chart._labels = None
+    else:
+        vals = [[float(v) for v in values] for _, values, _ in sets]
+        spec = {"type": "bar", "horizontal": horizontal, "stacked": stacked, "ncat": len(categories),
+                "sets": [(v, c) for v, (_, _, c) in zip(vals, sets)], "fmt": lf, "total_fmt": tf,
+                "end_labels": list(end_labels) if end_labels is not None else None,
+                "segments": labels == "auto"}
+        _set_labels(chart, spec, (kind, tuple(categories), tuple(map(tuple, vals)), tuple(end_labels or ())))
     return series
 
 
@@ -1121,7 +1420,8 @@ def _fill_sparse_axis(cat, categories):
 
 
 def line_chart(chart: QChart, categories, lines: list[tuple[str, list, str]], value_title=None,
-               value_fmt=None, area=False):
+               value_fmt=None, area=False, end_fmt=None, end_labels=True):
+    """end_labels: show the latest value of every line in a small pill at its last point."""
     from PySide6.QtCharts import QCategoryAxis
     categories = _unique([str(c) for c in categories])
     names = [l[0] for l in lines]
@@ -1129,8 +1429,13 @@ def line_chart(chart: QChart, categories, lines: list[tuple[str, list, str]], va
     kind = "line|" + ("s|" if sparse else "") + "|".join(names)
     maxv = max([max(v) if v else 0 for _, v, _ in lines] + [0])
     minv = min([min(v) if v else 0 for _, v, _ in lines] + [0])
-    top = max(1, maxv * 1.1)
+    top = max(1, maxv * (1.2 if end_labels else 1.1))      # room for the value pill above the line
     bottom = minv * 1.1 if minv < 0 else 0
+    if end_labels:
+        _set_labels(chart, {"type": "line", "fmt": end_fmt or value_fmt or _num_fmt},
+                    (kind, tuple(categories), tuple(tuple(v) for _, v, _ in lines)))
+    else:
+        chart._labels = None
     if getattr(chart, "_kind", None) == kind and getattr(chart, "_ncat", -1) == len(categories):
         for ls, (_, values, _) in zip(chart._lines, lines):
             ls.replace([QPointF(i, v) for i, v in enumerate(values)])
@@ -1272,6 +1577,11 @@ class DonutPanel(QWidget):
         self.center.setText(f"<div style='font-size:20pt; font-weight:700; color:{theme.TITLE}'>"
                             f"{sum(data.values())}</div><div style='color:{theme.MUTED}; font-size:8.5pt'>"
                             f"{self.caption}</div>")
+        if self.series is not None and data:
+            _set_labels(self.chart, {"type": "pie", "series": self.series,
+                                     "fmt": lambda sl: f"{sl._val:,.0f}"}, tuple(data.items()))
+        else:
+            self.chart._labels = None
         QTimer.singleShot(0, self._place_center)
 
     def _hover(self, sl, state):
@@ -1385,6 +1695,13 @@ class CalendarHeatmap(QWidget):
         from PySide6.QtCore import QSize
         left, top, cell, gap = self._geometry()
         return QSize(800, int(top + 8 * (cell + gap) + 24))
+
+    def resizeEvent(self, e):
+        # cells grow with the width – keep the bottom row and the legend from being cut off
+        super().resizeEvent(e)
+        h = max(170, self.sizeHint().height())
+        if self.minimumHeight() != h:
+            self.setMinimumHeight(h)
 
     def _hit(self, pos):
         for r, d, n in self._cells:

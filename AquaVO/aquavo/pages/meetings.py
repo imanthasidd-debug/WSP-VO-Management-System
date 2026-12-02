@@ -218,7 +218,7 @@ class MeetingsPage(QWidget):
         if ok:
             self.main.toast("Outlook draft opened – review and send it")
         else:
-            info(self, "Outlook not available", "AquaVO could not open Microsoft Outlook. Save the agenda as PDF and "
+            info(self, "Outlook not available", "WSP VO Management System could not open Microsoft Outlook. Save the agenda as PDF and "
                  "attach it to an e-mail instead.", kind="warning", details=msg)
 
     def mark_held(self):

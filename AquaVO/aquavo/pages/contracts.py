@@ -37,7 +37,7 @@ class ContractsPage(QWidget):
             r.addWidget(b)
         bar.lay.addLayout(r)
         lay.addWidget(bar)
-        c = Card("Contracts", "Enter each contract's original value once – AquaVO then calculates the cumulative % increase "
+        c = Card("Contracts", "Enter each contract's original value once – WSP VO Management System then calculates the cumulative % increase "
                  "for every VO automatically (an entered % on a VO still takes priority). Double-click to edit.")
         self.dt = DataTable(COLS, table_id="contracts", widths={"contract_no": 260, "project": 110, "contractor": 200,
                                                                 "_status_txt": 140},
@@ -77,7 +77,8 @@ class ContractsPage(QWidget):
         bar_chart(self.chart, names or ["–"],
                   [("Within limit", [round(min(r["cum_pct"] or 0, lim), 2) for r in top] or [0], theme.ACCENT),
                    ("Above limit", [round(max((r["cum_pct"] or 0) - lim, 0), 2) for r in top] or [0], theme.DANGER)],
-                  stacked=True, horizontal=True, value_title="% of original value",
+                  stacked=True, horizontal=True, value_title="% of original value", labels="total",
+                  total_fmt=lambda v: f"{v:.2f}%", headroom=1.2,
                   on_click=lambda i, s: self._edit(top[i]) if top else None, value_fmt=lambda v: f"{v:.2f}%")
 
     def _edit(self, row):

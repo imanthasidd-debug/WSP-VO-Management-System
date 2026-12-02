@@ -1,4 +1,4 @@
-"""Auto-update: looks for a newer 'AquaVO-Setup-x.y.z.exe' in a shared folder."""
+"""Auto-update: looks for a newer 'WSP VO Management System Setup x.y.z.exe' in a shared folder."""
 from __future__ import annotations
 
 import glob
@@ -18,8 +18,10 @@ def find_update(folder: str | None):
     if not folder or not os.path.isdir(folder):
         return None
     best = None
-    for p in glob.glob(os.path.join(folder, "AquaVO-Setup-*.exe")):
-        m = re.search(r"AquaVO-Setup-(\d+\.\d+\.\d+)\.exe$", os.path.basename(p), re.I)
+    # new name "WSP VO Management System Setup x.y.z.exe"; old "AquaVO-Setup-x.y.z.exe" still accepted
+    for p in glob.glob(os.path.join(folder, "*.exe")):
+        m = re.search(r"^(?:WSP VO Management System Setup |AquaVO-Setup-)(\d+\.\d+\.\d+)\.exe$",
+                      os.path.basename(p), re.I)
         if not m:
             continue
         v = m.group(1)
